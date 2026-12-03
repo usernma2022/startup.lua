@@ -1,9 +1,3 @@
--- RENAME TO STARTUP TO SECURE COMPUTER
--- password is Username
---================================================--
--- AWACS Secure Computer Login
---================================================--
-
 -- Prevent Ctrl+T termination
 os.pullEvent = os.pullEventRaw
 
