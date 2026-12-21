@@ -1,5 +1,5 @@
 -- =====================================================
---  ORE FINDER v3  (Pocket Computer + Geo Scanner)
+--  ORE FINDER v4  (Pocket Computer + Geo Scanner)
 --  Needs: Advanced Peripherals Geo Scanner upgrade
 --
 --  * Updates live, no button presses needed
@@ -15,7 +15,7 @@
 -- =====================================================
 
 -- ---------- VERSION ----------
-local VERSION = "V3"   -- shown at the top of every screen, so you can
+local VERSION = "V4"   -- shown at the top of every screen, so you can
                        -- tell at a glance whether an update arrived
 
 -- ---------- FILES ----------
@@ -182,11 +182,24 @@ local function prettyName(name)
   return name
 end
 
+-- Round to 1 decimal place
+local function round1(n)
+  return math.floor(n * 10 + 0.5) / 10
+end
+
+-- Number -> readable text: 3.0000001 -> "3", 3.46 -> "3.5"
+local function fmt(n)
+  local text = string.format("%.1f", round1(n))
+  text = text:gsub("%.0$", "")
+  if text == "-0" then text = "0" end
+  return text
+end
+
 local function shortDirections(b)
   local parts = {}
-  if b.x ~= 0 then parts[#parts + 1] = (b.x > 0 and "E" or "W") .. math.abs(b.x) end
-  if b.y ~= 0 then parts[#parts + 1] = (b.y > 0 and "U" or "D") .. math.abs(b.y) end
-  if b.z ~= 0 then parts[#parts + 1] = (b.z > 0 and "S" or "N") .. math.abs(b.z) end
+  if b.x ~= 0 then parts[#parts + 1] = (b.x > 0 and "E" or "W") .. fmt(math.abs(b.x)) end
+  if b.y ~= 0 then parts[#parts + 1] = (b.y > 0 and "U" or "D") .. fmt(math.abs(b.y)) end
+  if b.z ~= 0 then parts[#parts + 1] = (b.z > 0 and "S" or "N") .. fmt(math.abs(b.z)) end
   if #parts == 0 then return "HERE!" end
   return table.concat(parts, " ")
 end
@@ -204,6 +217,7 @@ local function rawScan()
   local ores = {}
   for _, b in ipairs(blocks) do
     if isOre(b, extraWords) then
+      b.x, b.y, b.z = round1(b.x), round1(b.y), round1(b.z)
       b.dist = math.sqrt(b.x * b.x + b.y * b.y + b.z * b.z)
       ores[#ores + 1] = b
     end
@@ -213,11 +227,16 @@ end
 
 -- Turn touching ore blocks of the same type into ONE vein.
 -- Each vein keeps only its nearest block.
+-- Block position -> text key (rounded to whole blocks)
+local function gridKey(x, y, z)
+  return math.floor(x + 0.5) .. "," .. math.floor(y + 0.5) .. "," .. math.floor(z + 0.5)
+end
+
 local function groupVeins(ores)
   local map = {}
   for _, o in ipairs(ores) do
     o.key = shortId(o.name)
-    map[o.x .. "," .. o.y .. "," .. o.z] = o
+    map[gridKey(o.x, o.y, o.z)] = o
   end
 
   local veins = {}
@@ -235,7 +254,7 @@ local function groupVeins(ores)
           for dy = -1, 1 do
             for dz = -1, 1 do
               if dx ~= 0 or dy ~= 0 or dz ~= 0 then
-                local n = map[(cur.x + dx) .. "," .. (cur.y + dy) .. "," .. (cur.z + dz)]
+                local n = map[gridKey(cur.x + dx, cur.y + dy, cur.z + dz)]
                 if n and not n.seen and n.key == start.key then
                   n.seen = true
                   stack[#stack + 1] = n
@@ -320,7 +339,7 @@ local function showHistory()
         color(colors.white)
         print("  " .. shortDirections({ x = h.dx, y = h.dy, z = h.dz }) .. "  " .. h.time)
         if h.abs then
-          print("  at " .. h.abs.x .. " " .. h.abs.y .. " " .. h.abs.z)
+          print("  at " .. fmt(h.abs.x) .. " " .. fmt(h.abs.y) .. " " .. fmt(h.abs.z))
         end
       end
     end
@@ -371,11 +390,11 @@ local function buildLines(veins, err)
     add(prettyName(best.name) .. extra, colors.lime)
     add("")
     if best.x == 0 then add("X: aligned")
-    else add("X: go " .. (best.x > 0 and "EAST " or "WEST ") .. math.abs(best.x)) end
+    else add("X: go " .. (best.x > 0 and "EAST " or "WEST ") .. fmt(math.abs(best.x))) end
     if best.y == 0 then add("Y: same level")
-    else add("Y: go " .. (best.y > 0 and "UP " or "DOWN ") .. math.abs(best.y)) end
+    else add("Y: go " .. (best.y > 0 and "UP " or "DOWN ") .. fmt(math.abs(best.y))) end
     if best.z == 0 then add("Z: aligned")
-    else add("Z: go " .. (best.z > 0 and "SOUTH " or "NORTH ") .. math.abs(best.z)) end
+    else add("Z: go " .. (best.z > 0 and "SOUTH " or "NORTH ") .. fmt(math.abs(best.z))) end
 
     if #veins > 1 then
       add("")
@@ -682,4 +701,5 @@ if not scanMethod then
 end
 
 loadAll()
+mainMenu()
 mainMenu()
