@@ -126,7 +126,23 @@ end
 -- =====================================================
 --  SCANNING
 -- =====================================================
-local scanner = peripheral.find("geoScanner")
+-- Different mod versions name the scanner differently, so we try a few
+-- names, then fall back to "any peripheral that has a chunkAnalyze method"
+-- (only the Geo Scanner has that).
+local function findScanner()
+  for _, name in ipairs({ "geoScanner", "geo_scanner" }) do
+    local p = peripheral.find(name)
+    if p then return p end
+  end
+  for _, side in ipairs(peripheral.getNames()) do
+    for _, method in ipairs(peripheral.getMethods(side) or {}) do
+      if method == "chunkAnalyze" then return peripheral.wrap(side) end
+    end
+  end
+  return nil
+end
+
+local scanner = findScanner()
 
 -- Returns a list of ores sorted nearest-first, or nil + error message
 local function scan()
@@ -378,12 +394,22 @@ if not scanner then
   print("No Geo Scanner found!")
   color(colors.white)
   print("")
-  print("Craft a pocket computer")
-  print("with the Geo Scanner")
-  print("upgrade (Advanced")
-  print("Peripherals mod).")
+  print("Peripherals I can see:")
+  local names = peripheral.getNames()
+  if #names == 0 then
+    print("  (none)")
+  else
+    for _, n in ipairs(names) do
+      print("  " .. n .. " = " .. tostring(peripheral.getType(n)))
+    end
+  end
+  print("")
+  print("Is the Geo Scanner")
+  print("upgrade on this pocket")
+  print("computer?")
   return
 end
 
 loadAll()
+mainMenu()
 mainMenu()
