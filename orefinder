@@ -130,23 +130,41 @@ end
 -- names, then fall back to "any peripheral that has a chunkAnalyze method"
 -- (only the Geo Scanner has that).
 local function findScanner()
-  for _, name in ipairs({ "geoScanner", "geo_scanner" }) do
-    local p = peripheral.find(name)
-    if p then return p end
+  for _, n in ipairs(peripheral.getNames()) do
+    local t = peripheral.getType(n)
+    local methods = peripheral.getMethods(n) or {}
+    local isGeo = (t == "geoScanner" or t == "geo_scanner")
+    for _, m in ipairs(methods) do
+      if m:lower():find("chunk") then isGeo = true end
+    end
+    if isGeo then return n, methods end
   end
-  for _, side in ipairs(peripheral.getNames()) do
-    for _, method in ipairs(peripheral.getMethods(side) or {}) do
-      if method == "chunkAnalyze" then return peripheral.wrap(side) end
+  return nil, {}
+end
+
+-- Method names changed between versions, so we pick the right one
+-- from the scanner's own method list.
+local function pickScanMethod(methods)
+  for _, wanted in ipairs({ "scan", "scanBlocks", "scan_blocks", "scanBlock" }) do
+    for _, m in ipairs(methods) do
+      if m == wanted then return m end
+    end
+  end
+  for _, m in ipairs(methods) do
+    local l = m:lower()
+    if l:find("scan") and not l:find("cooldown") and not l:find("cost") then
+      return m
     end
   end
   return nil
 end
 
-local scanner = findScanner()
+local scanner, scannerMethods = findScanner()
+local scanMethod = pickScanMethod(scannerMethods)
 
 -- Returns a list of ores sorted nearest-first, or nil + error message
 local function scan()
-  local blocks, err = scanner.scan(settings.radius)
+  local blocks, err = peripheral.call(scanner, scanMethod, settings.radius)
   if not blocks then return nil, tostring(err) end
 
   local wanted = settings.target:lower()
@@ -407,6 +425,17 @@ if not scanner then
   print("Is the Geo Scanner")
   print("upgrade on this pocket")
   print("computer?")
+  return
+end
+
+if not scanMethod then
+  clear()
+  color(colors.red)
+  print("Found the scanner but")
+  print("no scan method.")
+  color(colors.white)
+  print("Methods it has:")
+  for _, m in ipairs(scannerMethods) do print("  " .. m) end
   return
 end
 
