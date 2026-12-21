@@ -1,5 +1,5 @@
 -- =====================================================
---  ORE FINDER v2  (Pocket Computer + Geo Scanner)
+--  ORE FINDER v3  (Pocket Computer + Geo Scanner)
 --  Needs: Advanced Peripherals Geo Scanner upgrade
 --
 --  * Updates live, no button presses needed
@@ -14,6 +14,10 @@
 --   Z: SOUTH (+) / NORTH (-)
 -- =====================================================
 
+-- ---------- VERSION ----------
+local VERSION = "V3"   -- shown at the top of every screen, so you can
+                       -- tell at a glance whether an update arrived
+
 -- ---------- FILES ----------
 local SETTINGS_FILE = "orefinder_settings.txt"
 local HISTORY_FILE  = "orefinder_history.txt"
@@ -21,12 +25,12 @@ local MAX_HISTORY   = 30
 
 -- ---------- DEFAULT SETTINGS ----------
 local DEFAULTS = {
-  version = 2,
+  version = 3,
   radius  = 8,    -- how far the scanner looks (blocks)
   target  = "",   -- "" = any ore. Or e.g. "diamond, zinc"
   extra   = "",   -- extra block names to ALWAYS count as ores
   refresh = 2,    -- seconds between automatic scans
-  listMax = 5,    -- how many other veins to list
+  listMax = 25,   -- how many other veins to list (scroll to see them)
   veins   = true, -- group touching ores into one vein
 }
 
@@ -54,8 +58,10 @@ local function loadAll()
   for k, v in pairs(DEFAULTS) do settings[k] = v end
   local saved = loadTable(SETTINGS_FILE)
   if saved then
-    -- settings from the old version: use the new faster refresh
-    if saved.version ~= DEFAULTS.version then saved.refresh = nil end
+    -- settings saved by older versions: pick up the newer defaults
+    local v = saved.version or 0
+    if v < 2 then saved.refresh = nil end   -- faster refresh in v2
+    if v < 3 then saved.listMax = nil end   -- longer scrollable list in v3
     for k, v in pairs(saved) do settings[k] = v end
     settings.version = DEFAULTS.version
   end
@@ -79,7 +85,9 @@ local function title(text)
   color(colors.yellow)
   print(text)
   color(colors.white)
-  print(string.rep("-", 26))
+  local w = term.getSize()
+  local tag = "-- " .. VERSION .. " "
+  print(tag .. string.rep("-", math.max(0, w - #tag)))
 end
 
 local function footer(text)
@@ -334,55 +342,111 @@ end
 -- =====================================================
 --  THE TRACKER (live scanning screen)
 -- =====================================================
-local function drawResults(veins, err, tick)
-  title("ORE FINDER " .. (tick and "*" or " ") .. " r=" .. settings.radius)
+-- Builds the list of text lines for the results screen.
+-- (It is a list so the screen can scroll through it.)
+local function buildLines(veins, err)
+  local w = term.getSize()
+  local lines = {}
+  local function add(text, c)
+    lines[#lines + 1] = { text = text, color = c or colors.white }
+  end
+  local function addWrapped(text, c)
+    local width = w - 1
+    for i = 1, #text, width do add(text:sub(i, i + width - 1), c) end
+  end
 
   if err then
-    color(colors.red)
-    print("Scan problem:")
-    print(err)
-    color(colors.white)
-    print("")
-    print("Retrying...")
+    add("Scan problem:", colors.red)
+    addWrapped(err, colors.red)
+    add("")
+    add("Retrying...")
   elseif #veins == 0 then
     local what = settings.target == "" and "ores" or settings.target
-    print("No " .. what .. " in range.")
-    print("Keep moving, or raise")
-    print("the radius in Settings.")
+    addWrapped("No " .. what .. " in range.")
+    add("Keep moving, or raise")
+    add("the radius in Settings.")
   else
     local best = veins[1]
-    color(colors.lime)
     local extra = best.size > 1 and ("  (vein of " .. best.size .. ")") or ""
-    print(prettyName(best.name) .. extra)
-    color(colors.white)
-    print("")
-    if best.x == 0 then print("X: aligned")
-    else print("X: go " .. (best.x > 0 and "EAST " or "WEST ") .. math.abs(best.x)) end
-    if best.y == 0 then print("Y: same level")
-    else print("Y: go " .. (best.y > 0 and "UP " or "DOWN ") .. math.abs(best.y)) end
-    if best.z == 0 then print("Z: aligned")
-    else print("Z: go " .. (best.z > 0 and "SOUTH " or "NORTH ") .. math.abs(best.z)) end
+    add(prettyName(best.name) .. extra, colors.lime)
+    add("")
+    if best.x == 0 then add("X: aligned")
+    else add("X: go " .. (best.x > 0 and "EAST " or "WEST ") .. math.abs(best.x)) end
+    if best.y == 0 then add("Y: same level")
+    else add("Y: go " .. (best.y > 0 and "UP " or "DOWN ") .. math.abs(best.y)) end
+    if best.z == 0 then add("Z: aligned")
+    else add("Z: go " .. (best.z > 0 and "SOUTH " or "NORTH ") .. math.abs(best.z)) end
 
     if #veins > 1 then
-      print("")
-      color(colors.lightGray)
-      print("Other veins:")
-      for i = 2, math.min(#veins, settings.listMax + 1) do
+      add("")
+      add("Other veins:", colors.lightGray)
+      local last = math.min(#veins, settings.listMax + 1)
+      for i = 2, last do
         local v = veins[i]
         local sz = v.size > 1 and (" x" .. v.size) or ""
-        print(prettyName(v.name):sub(1, 8) .. " " .. shortDirections(v) .. sz)
+        add(prettyName(v.name):sub(1, 8) .. " " .. shortDirections(v) .. sz, colors.lightGray)
+      end
+      if #veins > last then
+        add("+" .. (#veins - last) .. " more", colors.gray)
       end
     end
   end
+  return lines
+end
 
-  footer("R=now S=save Q=back")
+-- How many text rows fit between the header and the footer
+local function bodyRows()
+  local _, h = term.getSize()
+  return h - 3
+end
+
+-- Draws the header, the visible part of the list, and the footer
+local function render(lines, scroll, tick)
+  local w, h = term.getSize()
+  title("ORE FINDER " .. (tick and "*" or " ") .. " r=" .. settings.radius)
+
+  for i = 1, bodyRows() do
+    local line = lines[scroll + i]
+    if not line then break end
+    term.setCursorPos(1, 2 + i)
+    color(line.color)
+    write(line.text:sub(1, w - 1))
+  end
+
+  -- little arrows show there is more to scroll to
+  color(colors.yellow)
+  if scroll > 0 then
+    term.setCursorPos(w, 3)
+    write("^")
+  end
+  if scroll < math.max(0, #lines - bodyRows()) then
+    term.setCursorPos(w, h - 1)
+    write("v")
+  end
+  color(colors.white)
+
+  footer("R=now S=save Q=back ^v")
 end
 
 local function tracker()
   local timer = os.startTimer(0)   -- first scan right away
   local latest = {}
-  local savedThisSession = false
+  local lines = {}
+  local scroll = 0                 -- 0 = top of the list (nearest vein)
   local tick = false
+  local savedThisSession = false
+
+  local function redraw()
+    local maxScroll = math.max(0, #lines - bodyRows())
+    if scroll > maxScroll then scroll = maxScroll end
+    if scroll < 0 then scroll = 0 end
+    render(lines, scroll, tick)
+  end
+
+  local function scrollBy(n)
+    scroll = scroll + n
+    redraw()
+  end
 
   while true do
     local ev, a = os.pullEvent()
@@ -391,13 +455,25 @@ local function tracker()
       tick = not tick                       -- blinking * shows it is live
       local veins, err = scan()
       latest = veins or {}
-      drawResults(latest, err, tick)
+      lines = buildLines(latest, err)
+      redraw()                              -- keeps your scroll position
       if veins and veins[1] and not savedThisSession then
         addHistory(veins[1])
         savedThisSession = true
       end
       -- scan failed (probably cooldown)? retry quickly
       timer = os.startTimer(err and 1 or settings.refresh)
+
+    elseif ev == "mouse_scroll" then        -- scroll wheel: a = -1 up, 1 down
+      scrollBy(a * 2)
+
+    elseif ev == "key" then
+      if a == keys.up then scrollBy(-1)
+      elseif a == keys.down then scrollBy(1)
+      elseif a == keys.pageUp then scrollBy(-bodyRows())
+      elseif a == keys.pageDown then scrollBy(bodyRows())
+      elseif a == keys.home then scroll = 0; redraw()
+      end
 
     elseif ev == "char" then
       local key = a:lower()
