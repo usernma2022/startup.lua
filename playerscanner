@@ -1,5 +1,5 @@
 -- =====================================================
---  PLAYER RADAR V1  (Pocket Computer + Player Detector)
+--  PLAYER RADAR V2  (Pocket Computer + Player Detector)
 --  Needs: Advanced Peripherals Player Detector upgrade
 --
 --  * Shows every player within range (max 192 blocks)
@@ -18,7 +18,7 @@
 -- =====================================================
 
 -- ---------- VERSION ----------
-local VERSION = "V1"
+local VERSION = "V2"
 
 -- ---------- LIMITS & FILES ----------
 local MAX_RANGE     = 192
@@ -119,12 +119,19 @@ local function findDetector()
     for _, m in ipairs(peripheral.getMethods(n) or {}) do
       map[norm(m)] = m
     end
-    if map["getplayerpos"] then return n, map end
+    local t = norm(peripheral.getType(n) or "")
+    if t == "playerdetector" or map["getplayerpos"] then return n, map end
   end
   return nil, {}
 end
 
 local detector, methodMap = findDetector()
+
+-- Which method tells us where a player is? (differs between versions)
+local posKey
+for _, key in ipairs({ "getplayerpos", "getplayer", "getplayerinfo", "getplayerposition" }) do
+  if methodMap[key] then posKey = key; break end
+end
 
 -- Safely call a detector method by its simple name.
 -- Returns the result, or nil + an error message.
@@ -208,7 +215,7 @@ local function scanPlayers()
   -- 1) Where are YOU?
   local mePos
   if settings.me ~= "" then
-    local p = call("getplayerpos", settings.me)
+    local p = call(posKey, settings.me)
     if type(p) == "table" and p.x then mePos = p end
   end
   if not mePos then
@@ -233,7 +240,7 @@ local function scanPlayers()
   for _, name in ipairs(names) do
     if name:lower() ~= myName then
       local p = { name = name, friend = isFriend(name) }
-      local pos = call("getplayerpos", name)
+      local pos = call(posKey, name)
       local keep = true
 
       if type(pos) == "table" and pos.x and mePos then
@@ -727,6 +734,20 @@ if not detector then
   return
 end
 
+if not posKey then
+  clear()
+  color(colors.red)
+  print("Detector found, but no")
+  print("player position method.")
+  color(colors.white)
+  print("Methods it has:")
+  local list = {}
+  for _, m in pairs(methodMap) do list[#list + 1] = m end
+  table.sort(list)
+  for _, m in ipairs(list) do print("  " .. m) end
+  return
+end
+
 loadAll()
 
 -- first launch: ask who you are
@@ -736,4 +757,5 @@ if not settings.asked then
   saveTable(SETTINGS_FILE, settings)
 end
 
+mainMenu()
 mainMenu()
