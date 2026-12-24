@@ -1,49 +1,739 @@
-local detector = peripheral.find("playerDetector")
+-- =====================================================
+--  PLAYER RADAR V1  (Pocket Computer + Player Detector)
+--  Needs: Advanced Peripherals Player Detector upgrade
+--
+--  * Shows every player within range (max 192 blocks)
+--  * Tells you how to get to them on X, Y and Z
+--  * ALERTS when a stranger enters range or gets close:
+--      - flashing red banner on the screen
+--      - the pocket computer's little light blinks red
+--        (visible on the item even with the screen closed)
+--  * Friends are shown in green and never set off alerts
+--  * Keeps a log of who showed up and when
+--
+--  Directions (Minecraft):
+--   X: EAST (+) / WEST (-)
+--   Y: UP (+)   / DOWN (-)
+--   Z: SOUTH (+) / NORTH (-)
+-- =====================================================
 
-if not detector then
-    error("Player Detector missing")
+-- ---------- VERSION ----------
+local VERSION = "V1"
+
+-- ---------- LIMITS & FILES ----------
+local MAX_RANGE     = 192
+local SETTINGS_FILE = "radar_settings.txt"
+local HISTORY_FILE  = "radar_history.txt"
+local MAX_HISTORY   = 40
+
+-- ---------- DEFAULT SETTINGS ----------
+local DEFAULTS = {
+  version = 1,
+  range   = 192,   -- how far to look (blocks, max 192)
+  danger  = 48,    -- a stranger closer than this = "CLOSE" alert
+  refresh = 1,     -- seconds between scans
+  alerts  = true,  -- alerts on/off
+  light   = true,  -- blink the pocket computer's light on alerts
+  me      = "",    -- YOUR Minecraft name (needed for directions)
+  friends = "",    -- names that never trigger alerts, "bob, alice"
+  asked   = false, -- have we asked for your name yet?
+}
+
+local settings = {}
+local history  = {}
+
+-- =====================================================
+--  SAVE / LOAD
+-- =====================================================
+local function saveTable(path, data)
+  local f = fs.open(path, "w")
+  f.write(textutils.serialize(data))
+  f.close()
 end
 
-local RANGE = 192
+local function loadTable(path)
+  if not fs.exists(path) then return nil end
+  local f = fs.open(path, "r")
+  local data = textutils.unserialize(f.readAll())
+  f.close()
+  return data
+end
 
-while true do
+local function loadAll()
+  for k, v in pairs(DEFAULTS) do settings[k] = v end
+  local saved = loadTable(SETTINGS_FILE)
+  if saved then
+    for k, v in pairs(saved) do settings[k] = v end
+  end
+  settings.version = DEFAULTS.version
+  settings.range = math.max(1, math.min(settings.range, MAX_RANGE))
+  history = loadTable(HISTORY_FILE) or {}
+end
 
-    term.clear()
-    term.setCursorPos(1,1)
+-- =====================================================
+--  SCREEN HELPERS
+-- =====================================================
+local function clear()
+  term.clear()
+  term.setCursorPos(1, 1)
+end
 
-    print("=== PLAYER SCAN ===")
-    print("Range: "..RANGE.."m")
-    print("")
+local function color(c)
+  if term.isColor() then term.setTextColor(c) end
+end
 
-    local players = detector.getPlayersInRange(RANGE)
+local function background(c)
+  if term.isColor() then term.setBackgroundColor(c) end
+end
 
-    if #players == 0 then
+local function title(text)
+  clear()
+  color(colors.yellow)
+  print(text)
+  color(colors.white)
+  local w = term.getSize()
+  local tag = "-- " .. VERSION .. " "
+  print(tag .. string.rep("-", math.max(0, w - #tag)))
+end
 
-        print("No players detected")
+local function footer(text)
+  local _, h = term.getSize()
+  term.setCursorPos(1, h)
+  color(colors.lightGray)
+  write(text)
+  color(colors.white)
+end
 
-    else
+-- =====================================================
+--  FINDING THE PLAYER DETECTOR
+-- =====================================================
+-- Method names differ between versions (getPlayerPos / get_player_pos),
+-- so we compare them with the underscores and capitals removed.
+local function norm(m)
+  return (m:lower():gsub("_", ""))
+end
 
-        for _,name in ipairs(players) do
-
-            local pos = detector.getPlayerPos(name)
-
-            if pos then
-                print(name)
-                print(
-                    "X:"..math.floor(pos.x)..
-                    " Y:"..math.floor(pos.y)..
-                    " Z:"..math.floor(pos.z)
-                )
-                print("")
-            else
-                print(name)
-                print("")
-            end
-
-        end
-
+local function findDetector()
+  for _, n in ipairs(peripheral.getNames()) do
+    local map = {}
+    for _, m in ipairs(peripheral.getMethods(n) or {}) do
+      map[norm(m)] = m
     end
-
-    sleep(1)
-
+    if map["getplayerpos"] then return n, map end
+  end
+  return nil, {}
 end
+
+local detector, methodMap = findDetector()
+
+-- Safely call a detector method by its simple name.
+-- Returns the result, or nil + an error message.
+local function call(key, ...)
+  local m = methodMap[key]
+  if not m then return nil, "no method " .. key end
+  local ok, a, b = pcall(peripheral.call, detector, m, ...)
+  if not ok then return nil, tostring(a) end
+  return a, b
+end
+
+-- A speaker is optional (a pocket computer only has ONE upgrade slot,
+-- so this only works if you run the script on a normal computer).
+local speaker = peripheral.find("speaker")
+
+-- =====================================================
+--  SMALL HELPERS
+-- =====================================================
+local function round(n)
+  return math.floor(n + 0.5)
+end
+
+local function nowText()
+  return "Day " .. os.day() .. " " .. textutils.formatTime(os.time(), true)
+end
+
+local function splitList(text)
+  local list = {}
+  for word in (text or ""):lower():gmatch("[^,%s]+") do
+    list[#list + 1] = word
+  end
+  return list
+end
+
+local function isFriend(name)
+  for _, f in ipairs(splitList(settings.friends)) do
+    if name:lower() == f then return true end
+  end
+  return false
+end
+
+local atan2 = math.atan2 or function(y, x) return math.atan(y, x) end
+local COMPASS = { "N", "NE", "E", "SE", "S", "SW", "W", "NW" }
+
+-- Compass direction from you to them
+local function heading(dx, dz)
+  if dx == 0 and dz == 0 then return "here" end
+  local angle = math.deg(atan2(dx, -dz))   -- 0 = north, 90 = east
+  if angle < 0 then angle = angle + 360 end
+  return COMPASS[math.floor((angle + 22.5) / 45) % 8 + 1]
+end
+
+-- "E80 U3 S70"
+local function shortDirections(x, y, z)
+  local parts = {}
+  if x ~= 0 then parts[#parts + 1] = (x > 0 and "E" or "W") .. math.abs(x) end
+  if y ~= 0 then parts[#parts + 1] = (y > 0 and "U" or "D") .. math.abs(y) end
+  if z ~= 0 then parts[#parts + 1] = (z > 0 and "S" or "N") .. math.abs(z) end
+  if #parts == 0 then return "HERE!" end
+  return table.concat(parts, " ")
+end
+
+-- The pocket computer's little light (also shows on the item!)
+local function setLight(c)
+  if settings.light and pocket and pocket.setLight then
+    pcall(pocket.setLight, c)
+  end
+end
+
+local function beep()
+  if speaker then
+    pcall(speaker.playNote, "pling", 3, 18)
+  end
+end
+
+-- =====================================================
+--  SCANNING
+-- =====================================================
+-- Returns: players (nearest first), havePosition, errorMessage
+local function scanPlayers()
+  -- 1) Where are YOU?
+  local mePos
+  if settings.me ~= "" then
+    local p = call("getplayerpos", settings.me)
+    if type(p) == "table" and p.x then mePos = p end
+  end
+  if not mePos then
+    local x, y, z = gps.locate(1)       -- backup: a GPS network
+    if x then mePos = { x = x, y = y, z = z } end
+  end
+
+  -- 2) Who is in range?
+  local names, err
+  if methodMap["getplayersinrange"] then
+    names, err = call("getplayersinrange", settings.range)
+  else
+    names, err = call("getonlineplayers")
+  end
+  if type(names) ~= "table" then
+    return nil, false, tostring(err or "no player list")
+  end
+
+  -- 3) Where are they?
+  local players = {}
+  local myName = settings.me:lower()
+  for _, name in ipairs(names) do
+    if name:lower() ~= myName then
+      local p = { name = name, friend = isFriend(name) }
+      local pos = call("getplayerpos", name)
+      local keep = true
+
+      if type(pos) == "table" and pos.x and mePos then
+        if mePos.dimension and pos.dimension and mePos.dimension ~= pos.dimension then
+          keep = false                      -- different dimension
+        else
+          p.x = round(pos.x - mePos.x)
+          p.y = round(pos.y - mePos.y)
+          p.z = round(pos.z - mePos.z)
+          p.dist = math.sqrt(p.x * p.x + p.y * p.y + p.z * p.z)
+          p.heading = heading(p.x, p.z)
+          p.dirs = shortDirections(p.x, p.y, p.z)
+          if p.dist > settings.range + 0.5 then keep = false end
+          -- no name set? then a player standing on you is probably you
+          if myName == "" and p.dist < 2 then keep = false end
+        end
+      end
+      if keep then players[#players + 1] = p end
+    end
+  end
+
+  table.sort(players, function(a, b)
+    return (a.dist or 1e9) < (b.dist or 1e9)
+  end)
+  return players, mePos ~= nil
+end
+
+-- =====================================================
+--  HISTORY / ALERT LOG
+-- =====================================================
+local function logEvent(kind, p)
+  local entry = {
+    kind = kind, name = p.name,
+    dist = p.dist and round(p.dist) or nil,
+    heading = p.heading, dirs = p.dirs,
+    time = nowText(),
+  }
+  table.insert(history, 1, entry)
+  while #history > MAX_HISTORY do table.remove(history) end
+  saveTable(HISTORY_FILE, history)
+  return entry
+end
+
+local KIND_COLOR = {
+  ENTERED = colors.red,
+  CLOSE   = colors.orange,
+  LEFT    = colors.lightGray,
+}
+
+local function showHistory()
+  local _, h = term.getSize()
+  local perPage = math.floor((h - 3) / 2)
+  local page = 1
+  while true do
+    title("ALERT LOG (" .. #history .. ")")
+    if #history == 0 then
+      print("Nothing logged yet.")
+    else
+      local first = (page - 1) * perPage + 1
+      for i = first, math.min(first + perPage - 1, #history) do
+        local e = history[i]
+        color(KIND_COLOR[e.kind] or colors.white)
+        print(i .. ". " .. e.kind .. " " .. e.name)
+        color(colors.white)
+        local where = e.dist and (e.dist .. "m " .. (e.heading or "")) or "?"
+        print("  " .. where .. "  " .. e.time)
+      end
+    end
+    footer("N/P=page C=clear Q=back")
+
+    local _, key = os.pullEvent("char")
+    key = key:lower()
+    if key == "q" then return
+    elseif key == "n" and page * perPage < #history then page = page + 1
+    elseif key == "p" and page > 1 then page = page - 1
+    elseif key == "c" then
+      history = {}
+      saveTable(HISTORY_FILE, history)
+      page = 1
+    end
+  end
+end
+
+-- =====================================================
+--  ALERT SYSTEM
+-- =====================================================
+local tracked = {}   -- strangers currently in range
+local pending = {}   -- alerts you have not dismissed yet (newest first)
+
+-- Looks at the latest scan and raises alerts. Returns true if a NEW alert fired.
+--  ENTERED : a stranger came into range
+--  CLOSE   : a stranger came closer than your "danger" distance
+--  LEFT    : they went away (logged only, no alert)
+local function processAlerts(players)
+  local newAlert = false
+  local seen = {}
+
+  local function raise(kind, p)
+    local e = logEvent(kind, p)
+    if settings.alerts then
+      table.insert(pending, 1, e)
+      while #pending > 10 do table.remove(pending) end
+      newAlert = true
+    end
+  end
+
+  for _, p in ipairs(players) do
+    if not p.friend then
+      local key = p.name:lower()
+      seen[key] = true
+      local st = tracked[key]
+      if not st then
+        st = { name = p.name, misses = 0, close = (p.dist or 1e9) <= settings.danger }
+        tracked[key] = st
+        raise("ENTERED", p)
+      end
+      st.misses = 0
+      if p.dist then
+        if p.dist <= settings.danger and not st.close then
+          st.close = true
+          raise("CLOSE", p)
+        elseif p.dist > settings.danger + 15 then
+          st.close = false                  -- backed off: re-arm the alert
+        end
+      end
+    end
+  end
+
+  -- someone gone for 3 scans in a row = they left
+  for key, st in pairs(tracked) do
+    if not seen[key] then
+      st.misses = st.misses + 1
+      if st.misses >= 3 then
+        logEvent("LEFT", { name = st.name })
+        tracked[key] = nil
+      end
+    end
+  end
+  return newAlert
+end
+
+-- =====================================================
+--  THE RADAR SCREEN
+-- =====================================================
+local function alertDetail(e)
+  if e.dist then
+    return e.dist .. "m " .. (e.heading or "") .. "  " .. (e.dirs or "")
+  end
+  return "position unknown"
+end
+
+local function buildLines(players, havePos, err, blink)
+  local w = term.getSize()
+  local lines = {}
+  local function add(text, c, bg)
+    lines[#lines + 1] = { text = text, color = c or colors.white, bg = bg }
+  end
+  local function addWrapped(text, c)
+    local width = w - 1
+    for i = 1, #text, width do add(text:sub(i, i + width - 1), c) end
+  end
+
+  -- flashing alert banner (always at the top)
+  if #pending > 0 then
+    local bg = blink and colors.red or colors.black
+    local show = math.min(#pending, 2)
+    for i = 1, show do
+      local e = pending[i]
+      add("!! " .. e.kind .. "  " .. e.name, colors.white, bg)
+      add("   " .. alertDetail(e), colors.white, bg)
+    end
+    if #pending > show then
+      add("+" .. (#pending - show) .. " more alerts", colors.red)
+    end
+    add("A = dismiss alerts", colors.yellow)
+    add("")
+  end
+
+  add("Range " .. settings.range .. "  Alerts " .. (settings.alerts and "ON" or "OFF"),
+      colors.lightGray)
+
+  if err then
+    add("")
+    add("Scan problem:", colors.red)
+    addWrapped(err, colors.red)
+    add("Retrying...")
+    return lines
+  end
+
+  if not havePos then
+    add("")
+    add("No position fix!", colors.orange)
+    add("Set YOUR name in")
+    add("Settings, or use GPS.")
+    add("")
+    add("Names in range:", colors.lightGray)
+    if #players == 0 then add("  nobody") end
+    for _, p in ipairs(players) do
+      add("  " .. p.name, p.friend and colors.lime or colors.white)
+    end
+    return lines
+  end
+
+  if #players == 0 then
+    add("")
+    add("ALL CLEAR", colors.lime)
+    add("No one within " .. settings.range .. ".")
+    return lines
+  end
+
+  -- the nearest player, in detail
+  local best = players[1]
+  local c = best.friend and colors.lime
+         or ((best.dist or 1e9) <= settings.danger and colors.red or colors.yellow)
+  add("")
+  add("NEAREST: " .. best.name .. (best.friend and " (friend)" or ""), c)
+  if best.dist then
+    add(round(best.dist) .. " blocks  " .. best.heading)
+    if best.x == 0 then add("X: aligned")
+    else add("X: go " .. (best.x > 0 and "EAST " or "WEST ") .. math.abs(best.x)) end
+    if best.y == 0 then add("Y: same level")
+    else add("Y: go " .. (best.y > 0 and "UP " or "DOWN ") .. math.abs(best.y)) end
+    if best.z == 0 then add("Z: aligned")
+    else add("Z: go " .. (best.z > 0 and "SOUTH " or "NORTH ") .. math.abs(best.z)) end
+  else
+    add("position unknown")
+  end
+
+  -- everyone else
+  if #players > 1 then
+    add("")
+    add("Others (" .. (#players - 1) .. "):", colors.lightGray)
+    for i = 2, #players do
+      local p = players[i]
+      local pc = p.friend and colors.lime
+              or ((p.dist or 1e9) <= settings.danger and colors.red or colors.white)
+      if p.dist then
+        add(p.name:sub(1, 12) .. " " .. round(p.dist) .. "m " .. p.heading, pc)
+        add("  " .. p.dirs, colors.lightGray)
+      else
+        add(p.name .. " ?", pc)
+      end
+    end
+  end
+  return lines
+end
+
+local function bodyRows()
+  local _, h = term.getSize()
+  return h - 3
+end
+
+local function render(lines, scroll, blink)
+  local w, h = term.getSize()
+  title("PLAYER RADAR " .. (blink and "*" or " "))
+
+  for i = 1, bodyRows() do
+    local line = lines[scroll + i]
+    if not line then break end
+    term.setCursorPos(1, 2 + i)
+    color(line.color)
+    local text = line.text:sub(1, w - 1)
+    if line.bg then
+      background(line.bg)
+      text = text .. string.rep(" ", w - 1 - #text)   -- fill the whole row
+    end
+    write(text)
+    background(colors.black)
+  end
+
+  color(colors.yellow)
+  if scroll > 0 then
+    term.setCursorPos(w, 3)
+    write("^")
+  end
+  if scroll < math.max(0, #lines - bodyRows()) then
+    term.setCursorPos(w, h - 1)
+    write("v")
+  end
+  color(colors.white)
+
+  footer("A=ack Q=back ^v")
+end
+
+local function radar()
+  tracked, pending = {}, {}
+  local players, havePos, err = {}, true, nil
+  local lines = {}
+  local scroll = 0                  -- 0 = top (alerts + nearest player)
+  local blink = false
+  local lastScan = -999
+  local timer = os.startTimer(0)
+
+  local function redraw()
+    local maxScroll = math.max(0, #lines - bodyRows())
+    if scroll > maxScroll then scroll = maxScroll end
+    if scroll < 0 then scroll = 0 end
+    render(lines, scroll, blink)
+  end
+
+  local function scrollBy(n)
+    scroll = scroll + n
+    redraw()
+  end
+
+  while true do
+    local ev, a = os.pullEvent()
+
+    if ev == "timer" and a == timer then
+      blink = not blink
+
+      -- scan every "refresh" seconds (the screen itself updates twice a second)
+      if os.clock() - lastScan >= settings.refresh then
+        lastScan = os.clock()
+        local p, hp, e = scanPlayers()
+        err = e
+        if p then
+          players, havePos = p, hp
+          if processAlerts(players) then
+            scroll = 0                           -- jump to the alert
+            beep()
+          end
+        end
+      end
+
+      -- pocket computer light: red blink = unread alert, green = all good
+      if #pending > 0 then
+        setLight(blink and colors.red or false)
+        if blink then beep() end
+      else
+        setLight(colors.lime)
+      end
+
+      lines = buildLines(players, havePos, err, blink)
+      redraw()
+      timer = os.startTimer(0.5)
+
+    elseif ev == "mouse_scroll" then
+      scrollBy(a * 2)
+
+    elseif ev == "key" then
+      if a == keys.up then scrollBy(-1)
+      elseif a == keys.down then scrollBy(1)
+      elseif a == keys.pageUp then scrollBy(-bodyRows())
+      elseif a == keys.pageDown then scrollBy(bodyRows())
+      elseif a == keys.home then scroll = 0; redraw()
+      end
+
+    elseif ev == "char" then
+      local key = a:lower()
+      if key == "q" then
+        os.cancelTimer(timer)
+        setLight(false)
+        return
+      elseif key == "a" then
+        pending = {}                              -- dismiss alerts
+        lines = buildLines(players, havePos, err, blink)
+        redraw()
+      end
+    end
+  end
+end
+
+-- =====================================================
+--  SETTINGS
+-- =====================================================
+local function askNumber(prompt, current, low, high)
+  print(prompt .. " (" .. low .. "-" .. high .. ")")
+  write("Now " .. current .. " > ")
+  local n = tonumber(read())
+  if n and n >= low and n <= high then return math.floor(n) end
+  print("Not changed.")
+  sleep(1)
+  return current
+end
+
+local function askName()
+  clear()
+  print("Your Minecraft name?")
+  print("(needed to work out")
+  print("directions to others)")
+  write("> ")
+  local name = read()
+  if name ~= "" then settings.me = name end
+end
+
+local function settingsMenu()
+  while true do
+    title("SETTINGS")
+    print("1. Range:   " .. settings.range .. " (max " .. MAX_RANGE .. ")")
+    print("2. Danger:  " .. settings.danger)
+    print("3. You:     " .. (settings.me == "" and "NOT SET" or settings.me))
+    print("4. Friends: " .. (settings.friends == "" and "none" or settings.friends:sub(1, 12)))
+    print("5. Alerts:  " .. (settings.alerts and "ON" or "OFF"))
+    print("6. Light:   " .. (settings.light and "ON" or "OFF"))
+    print("7. Refresh: " .. settings.refresh .. "s")
+    print("8. Reset defaults")
+    print("9. Back")
+
+    local _, key = os.pullEvent("char")
+    if key == "1" then
+      clear()
+      settings.range = askNumber("Radar range", settings.range, 1, MAX_RANGE)
+    elseif key == "2" then
+      clear()
+      print("Strangers closer than")
+      print("this fire a CLOSE alert")
+      settings.danger = askNumber("Danger distance", settings.danger, 1, MAX_RANGE)
+    elseif key == "3" then
+      askName()
+    elseif key == "4" then
+      clear()
+      print("Friends never set off")
+      print("alerts. Names split by")
+      print("commas, e.g.")
+      print("bob, alice")
+      print("Empty = no friends")
+      write("> ")
+      settings.friends = read():lower()
+    elseif key == "5" then
+      settings.alerts = not settings.alerts
+    elseif key == "6" then
+      settings.light = not settings.light
+    elseif key == "7" then
+      clear()
+      settings.refresh = askNumber("Seconds between scans", settings.refresh, 1, 30)
+    elseif key == "8" then
+      local me, friends = settings.me, settings.friends
+      for k, v in pairs(DEFAULTS) do settings[k] = v end
+      settings.me, settings.friends, settings.asked = me, friends, true
+      print("Reset! (name + friends kept)")
+      sleep(1)
+    elseif key == "9" then
+      saveTable(SETTINGS_FILE, settings)
+      return
+    end
+    saveTable(SETTINGS_FILE, settings)
+  end
+end
+
+-- =====================================================
+--  MAIN MENU
+-- =====================================================
+local function mainMenu()
+  while true do
+    title("PLAYER RADAR")
+    print("1. Start radar")
+    print("2. Alert log")
+    print("3. Settings")
+    print("4. Quit")
+    print("")
+    color(colors.lightGray)
+    print("You: " .. (settings.me == "" and "NOT SET" or settings.me))
+    print("Range: " .. settings.range .. "  Alerts: " .. (settings.alerts and "ON" or "OFF"))
+    color(colors.white)
+
+    local _, key = os.pullEvent("char")
+    if key == "1" then radar()
+    elseif key == "2" then showHistory()
+    elseif key == "3" then settingsMenu()
+    elseif key == "4" then
+      setLight(false)
+      clear()
+      return
+    end
+  end
+end
+
+-- =====================================================
+--  START
+-- =====================================================
+if not detector then
+  clear()
+  color(colors.red)
+  print("No Player Detector!")
+  color(colors.white)
+  print("")
+  print("Peripherals I can see:")
+  local names = peripheral.getNames()
+  if #names == 0 then
+    print("  (none)")
+  else
+    for _, n in ipairs(names) do
+      print("  " .. n .. " = " .. tostring(peripheral.getType(n)))
+    end
+  end
+  print("")
+  print("Is the Player Detector")
+  print("upgrade on this pocket")
+  print("computer?")
+  return
+end
+
+loadAll()
+
+-- first launch: ask who you are
+if not settings.asked then
+  askName()
+  settings.asked = true
+  saveTable(SETTINGS_FILE, settings)
+end
+
+mainMenu()
